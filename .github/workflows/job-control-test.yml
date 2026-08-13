@@ -1,0 +1,183 @@
+name: Job control regression test
+
+on:
+  push:
+    branches:
+      - agent/job-control-ci
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build and Wayland dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build pkg-config libwayland-dev wayland-protocols weston
+
+      - name: Build patched tree
+        run: |
+          meson setup build -D protocols=enabled
+          ninja -C build
+
+      - name: Build baseline master
+        run: |
+          git worktree add "$RUNNER_TEMP/baseline" master
+          meson setup "$RUNNER_TEMP/baseline/build" "$RUNNER_TEMP/baseline" -D protocols=enabled
+          ninja -C "$RUNNER_TEMP/baseline/build"
+
+      - name: Start headless Wayland compositor
+        run: |
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg-runtime"
+          mkdir -p "$XDG_RUNTIME_DIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          echo "WAYLAND_DISPLAY=wayland-test" >> "$GITHUB_ENV"
+          weston --backend=headless-backend.so --socket=wayland-test --idle-time=0 --log="$RUNNER_TEMP/weston.log" &
+          echo $! > "$RUNNER_TEMP/weston.pid"
+          for _ in $(seq 1 50); do
+            if [ -S "$XDG_RUNTIME_DIR/wayland-test" ]; then
+              exit 0
+            fi
+            sleep 0.1
+          done
+          cat "$RUNNER_TEMP/weston.log"
+          exit 1
+
+      - name: Verify baseline fails and patch survives Ctrl-Z
+        run: |
+          python3 - <<'PY'
+          import os
+          import pty
+          import select
+          import signal
+          import subprocess
+          import time
+
+          runner = os.environ["RUNNER_TEMP"]
+          cases = [
+              (f"{runner}/baseline/build/src/wl-copy", f"{runner}/baseline/build/src/wl-paste", False),
+              (os.path.abspath("build/src/wl-copy"), os.path.abspath("build/src/wl-paste"), True),
+          ]
+
+          def read_until(fd, needle, timeout=5):
+              data = b""
+              deadline = time.time() + timeout
+              while time.time() < deadline:
+                  ready, _, _ = select.select([fd], [], [], 0.1)
+                  if not ready:
+                      continue
+                  try:
+                      chunk = os.read(fd, 4096)
+                  except OSError:
+                      break
+                  data += chunk
+                  if needle in data:
+                      return data
+              raise RuntimeError(f"timed out waiting for {needle!r}: {data!r}")
+
+          def provider_info():
+              deadline = time.time() + 5
+              while time.time() < deadline:
+                  result = subprocess.run(
+                      ["pgrep", "-x", "wl-copy"],
+                      text=True,
+                      capture_output=True,
+                  )
+                  pids = [int(p) for p in result.stdout.split()]
+                  if pids:
+                      pid = pids[-1]
+                      out = subprocess.check_output(
+                          ["ps", "-o", "pid=,pgid=,sid=,stat=", "-p", str(pid)],
+                          text=True,
+                      ).strip().split()
+                      return tuple([int(out[0]), int(out[1]), int(out[2]), out[3]])
+                  time.sleep(0.1)
+              raise RuntimeError("wl-copy provider did not appear")
+
+          def cleanup(shell_pid):
+              subprocess.run(["pkill", "-CONT", "-x", "wl-copy"], check=False)
+              subprocess.run(["pkill", "-TERM", "-x", "wl-copy"], check=False)
+              try:
+                  os.kill(shell_pid, signal.SIGHUP)
+              except ProcessLookupError:
+                  pass
+              time.sleep(0.1)
+
+          for copy_bin, paste_bin, should_survive in cases:
+              subprocess.run(["pkill", "-TERM", "-x", "wl-copy"], check=False)
+              pid, fd = pty.fork()
+              if pid == 0:
+                  env = os.environ.copy()
+                  env["PS1"] = "PROMPT> "
+                  os.execve("/bin/bash", ["bash", "--noprofile", "--norc", "-i"], env)
+
+              try:
+                  read_until(fd, b"PROMPT> ")
+                  command = f"sh -c 'printf test | {copy_bin} -t text/plain; sleep 9999'\n"
+                  os.write(fd, command.encode())
+                  time.sleep(0.5)
+
+                  provider_pid, provider_pgid, provider_sid, provider_stat = provider_info()
+                  foreground_pgid = os.tcgetpgrp(fd)
+                  shell_sid = os.getsid(pid)
+
+                  print(
+                      "before Ctrl-Z:",
+                      f"provider_pid={provider_pid}",
+                      f"provider_pgid={provider_pgid}",
+                      f"foreground_pgid={foreground_pgid}",
+                      f"provider_sid={provider_sid}",
+                      f"shell_sid={shell_sid}",
+                      f"stat={provider_stat}",
+                  )
+
+                  if provider_sid != shell_sid:
+                      raise AssertionError("clipboard provider unexpectedly changed sessions")
+                  if should_survive and provider_pgid == foreground_pgid:
+                      raise AssertionError("patched provider remained in foreground process group")
+                  if not should_survive and provider_pgid != foreground_pgid:
+                      raise AssertionError("baseline no longer reproduces inherited process group")
+
+                  os.write(fd, b"\x1a")
+                  read_until(fd, b"PROMPT> ")
+                  time.sleep(0.2)
+
+                  provider_pid, provider_pgid, provider_sid, provider_stat = provider_info()
+                  print("after Ctrl-Z:", f"provider_pgid={provider_pgid}", f"stat={provider_stat}")
+
+                  try:
+                      pasted = subprocess.run(
+                          [paste_bin, "-n"],
+                          text=True,
+                          capture_output=True,
+                          timeout=2,
+                          check=True,
+                      ).stdout
+                      paste_completed = True
+                  except subprocess.TimeoutExpired:
+                      pasted = ""
+                      paste_completed = False
+
+                  if should_survive:
+                      if provider_stat.startswith("T"):
+                          raise AssertionError("patched clipboard provider was stopped by Ctrl-Z")
+                      if not paste_completed or pasted != "test":
+                          raise AssertionError(f"patched paste failed: completed={paste_completed}, value={pasted!r}")
+                  else:
+                      if not provider_stat.startswith("T"):
+                          raise AssertionError("baseline provider was not stopped; reproduction failed")
+                      if paste_completed:
+                          raise AssertionError(f"baseline paste unexpectedly completed: {pasted!r}")
+              finally:
+                  cleanup(pid)
+                  try:
+                      os.close(fd)
+                  except OSError:
+                      pass
+
+          print("baseline reproduced; patched provider remains pasteable after Ctrl-Z")
+          PY

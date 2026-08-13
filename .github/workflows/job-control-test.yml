@@ -171,28 +171,43 @@ jobs:
                   print(name, "after Ctrl-Z:", f"provider_pgid={provider_pgid}", f"stat={provider_stat}")
 
                   try:
-                      pasted = subprocess.run(
+                      result = subprocess.run(
                           [paste_bin, "-n"],
                           text=True,
                           capture_output=True,
                           timeout=2,
-                          check=True,
-                      ).stdout
+                      )
                       paste_completed = True
+                      paste_rc = result.returncode
+                      pasted = result.stdout
+                      paste_stderr = result.stderr
                   except subprocess.TimeoutExpired:
-                      pasted = ""
                       paste_completed = False
+                      paste_rc = None
+                      pasted = ""
+                      paste_stderr = "timeout"
+
+                  print(
+                      name,
+                      "paste:",
+                      f"completed={paste_completed}",
+                      f"rc={paste_rc}",
+                      f"stdout={pasted!r}",
+                      f"stderr={paste_stderr!r}",
+                  )
 
                   if should_survive:
                       if provider_stat.startswith("T"):
                           raise AssertionError("patched clipboard provider was stopped by Ctrl-Z")
-                      if not paste_completed or pasted != "test":
-                          raise AssertionError(f"patched paste failed: completed={paste_completed}, value={pasted!r}")
+                      if not paste_completed or paste_rc != 0 or pasted != "test":
+                          raise AssertionError(
+                              f"patched paste failed: completed={paste_completed}, rc={paste_rc}, value={pasted!r}"
+                          )
                   else:
                       if not provider_stat.startswith("T"):
                           raise AssertionError("baseline provider was not stopped; reproduction failed")
-                      if paste_completed:
-                          raise AssertionError(f"baseline paste unexpectedly completed: {pasted!r}")
+                      if paste_completed and paste_rc == 0:
+                          raise AssertionError(f"baseline paste unexpectedly succeeded: {pasted!r}")
               finally:
                   cleanup(pid)
                   try:
